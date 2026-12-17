@@ -4,7 +4,7 @@
 
 目标是用尽量少的代码 (单文件 `main.py`, 参考实现约 266 行) 理解 Agent 的核心机制: 模型怎样通过 Tool Call 调用外部函数, 主循环怎样驱动多轮推理, 工具和 API 出错时怎样处理, 上下文和 Token 怎样管理.
 
-> 项目按 6 个步骤迭代推进, 当前已完成步骤 1-2, 其余步骤按计划实现中.
+> 项目按 6 个步骤迭代推进, 当前已完成步骤 1-3, 其余步骤按计划实现中.
 
 ## 当前进度
 
@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | 1 | Tool Call 协议往返: `chat()` 封装与手工拼接两轮消息 | 已完成 |
 | 2 | Agent 主循环与运行记录: `run(messages, user_input, max_iterations=10)`, 每圈一行运行记录, `while True: input()` 入口 | 已完成 |
-| 3 | 工具注册与错误回传: 高德 `geocode` / `weather` 真实工具, `write_file`, `slow_or_fail` | 计划中 |
+| 3 | 工具注册与错误回传: 高德 `geocode` / `weather` 真实工具, `write_file`, `slow_or_fail` | 已完成 |
 | 4 | API 错误分类与工具超时 | 计划中 |
 | 5 | Token 统计与按轮裁剪上下文 | 计划中 |
 | 6 | 人工审批钩子 | 计划中 |
@@ -36,6 +36,15 @@
 - 跑满 `max_iterations` 圈仍未结束时打印 `[提示] 已达到最大轮数 N, 停止`.
 - `__main__`: `while True: input()` 多轮入口, 所有提问共用同一份 `messages`.
 
+## 已实现的步骤 3
+
+- `TOOLS` 显式工具注册表: 工具名 -> `schema` / `fn` / `requires_approval`, 每次请求把全部工具的 schema 传给模型.
+- 4 个工具: 高德 `geocode`(地点名 -> adcode 和经纬度), 高德 `weather`(按 adcode 查实时天气), 本地 `write_file`(`requires_approval=True`, 留给步骤 6 审批), `slow_or_fail`(sleep 10 秒或抛异常, 用于超时和错误演练).
+- 高德接口检查 JSON 的 `status == "1"`(HTTP 200 也可能业务报错), 并处理空 `geocodes` / `lives`.
+- `run_tool(call)` 统一校验未知工具, JSON 解析失败, 缺少必填参数, 参数不是对象和工具执行异常, 一律返回 `"ERROR: ..."` 作为 `tool` 消息回传, 让模型自纠错.
+- `run()` 改调 `run_tool`, 运行记录按 `result.startswith("ERROR")` 判 `Succeed` / `Failed`.
+- 工具描述收紧: 查天气必须先调 `geocode` 获取 adcode, `weather` 的 `city` 只接受 adcode.
+
 ## 快速开始
 
 要求 Python >= 3.13 和 [uv](https://docs.astral.sh/uv/).
@@ -44,14 +53,20 @@
 uv sync
 ```
 
-在项目根目录创建 `.env` (已被 `.gitignore` 忽略):
+在项目根目录创建 `.env` (已被 `.gitignore` 忽略), 变量清单见 `.env.example`:
 
 ```dotenv
+# DeepSeek
 DEEPSEEK_API_URL=https://api.deepseek.com/chat/completions
 DEEPSEEK_API_KEY=sk-your-api-key
+
+# 高德 Web 服务
+AMAP_GEOCODE_URL=https://restapi.amap.com/v3/geocode/geo
+AMAP_WEATHER_URL=https://restapi.amap.com/v3/weather/weatherInfo
+AMAP_API_KEY=your-amap-web-service-key
 ```
 
-`main.py` 启动时用 `python-dotenv` 的 `load_dotenv()` 读取它, 缺少 `DEEPSEEK_API_URL` 或 `DEEPSEEK_API_KEY` 会直接报 `KeyError`. 步骤 3 接入高德后还会用到 `AMAP_API_KEY`.
+`main.py` 启动时用 `python-dotenv` 的 `load_dotenv()` 读取它, 缺少任意一个变量会直接报 `KeyError`.
 
 运行:
 
@@ -62,13 +77,14 @@ uv run python main.py
 输出 (示例, 以实际运行为准):
 
 ```text
-你: 杭州天气怎么样?
-[第 1 圈] get_weather 参数={"location": "杭州"} Succeed 耗时=0.00s | roles: system -> user -> assistant -> tool
-[第 2 圈] 最终回答 耗时=0.45s | roles: system -> user -> assistant -> tool -> assistant
-助手: 杭州现在天气晴朗，气温约 24℃。
+你: 查一下苏州的天气
+[第 1 圈] geocode 参数={"address": "苏州"} Succeed 耗时=0.20s | roles: system -> user -> assistant -> tool
+[第 2 圈] weather 参数={"city": "320500"} Succeed 耗时=0.16s | roles: system -> user -> assistant -> tool -> assistant -> tool
+[第 3 圈] 最终回答 耗时=1.67s | roles: system -> user -> assistant -> tool -> assistant -> tool -> assistant
+助手: 苏州目前天气晴，气温 3℃，东北风 ≤3 级。
 ```
 
-假天气数据只有杭州, 北京, 上海, 其他地点会返回"暂不可用"; 步骤 3 接入高德后会替换为真实天气.
+`geocode` / `weather` 调用高德 Web 服务, 需要 `.env` 里的 `AMAP_API_KEY`; 查不到地名或接口业务失败时, 工具返回 `ERROR: ...` 文本交给模型解释.
 
 ## 设计取舍
 
@@ -85,5 +101,6 @@ mini-agent-runtime/
 ├── main.py         # 全部运行时逻辑
 ├── pyproject.toml
 ├── uv.lock
+├── .env.example    # 环境变量模板
 └── .env            # 本地环境变量, 不提交
 ```
