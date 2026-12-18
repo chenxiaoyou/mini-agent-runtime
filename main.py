@@ -102,7 +102,7 @@ def run_tool(call: dict[str, Any]) -> str:
     # 统一执行一个 tool_call: 未知工具、参数解析失败、缺必填参数或执行异常都返回 "ERROR: ..." 字符串, 交给模型自纠错
     func = call.get("function") or {}
     name = func.get("name")
-    if name not in TOOLS:
+    if not isinstance(name, str) or name not in TOOLS:
         return f"ERROR: 未知工具 {name}"
     try:
         args = json.loads(func.get("arguments", ""))
