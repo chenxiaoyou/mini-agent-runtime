@@ -5,6 +5,7 @@ import os
 import unittest
 from unittest import mock
 
+# main.py 在 import 时就从环境变量读取配置, 这里先塞占位值, 让测试不依赖 .env
 for key in (
     "DEEPSEEK_API_URL",
     "DEEPSEEK_API_KEY",
@@ -19,6 +20,7 @@ import main
 SYSTEM = {"role": "system", "content": "你是一个简洁的助手."}
 
 
+# 构造一条 tool_call, 默认参数对应一次 geocode 调用
 def tool_call(call_id="call_1", name="geocode", arguments='{"address": "苏州"}'):
     return {
         "id": call_id,
@@ -27,6 +29,7 @@ def tool_call(call_id="call_1", name="geocode", arguments='{"address": "苏州"}
     }
 
 
+# 构造一轮完整对话: user -> assistant(tool_calls) -> tool -> assistant(最终回答)
 def make_turn(turn_id):
     return [
         {"role": "user", "content": f"问题 {turn_id}"},
@@ -40,6 +43,7 @@ def make_turn(turn_id):
     ]
 
 
+# 构造 system + turn_count 轮对话的历史, 用于裁剪和回滚测试
 def make_history(turn_count=2):
     messages = [SYSTEM]
     for turn_id in range(1, turn_count + 1):
@@ -47,6 +51,7 @@ def make_history(turn_count=2):
     return messages
 
 
+# 替代 httpx 响应对象: 按需返回 payload 或让 .json() 抛异常
 class FakeResponse:
     def __init__(self, status_code=200, payload=None, text="", json_error=None):
         self.status_code = status_code
@@ -83,6 +88,7 @@ class RunToolTests(unittest.TestCase):
         self.assertEqual(main.run_tool(call), "ERROR: 缺少必填参数 ['address']")
 
     def test_unexpected_kwarg(self):
+        # 多传了 schema 之外的 x: geocode(**args) 抛 TypeError, 被 run_tool 兜成 ERROR 文本
         call = {
             "function": {"name": "geocode", "arguments": '{"address": "苏州", "x": 1}'}
         }
@@ -153,6 +159,7 @@ class TokenTrimTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
 
     def test_removes_oldest_whole_turn_and_updates_baseline(self):
+        # 阈值设为 1 保证一定超限: 两轮删到只剩最后一轮, 基线同步扣减
         session = main.Session(make_history(2))
         session.last_prompt_tokens = 500
         session.last_request_len = len(session.messages)
@@ -170,6 +177,7 @@ class TokenTrimTests(unittest.TestCase):
         self.assertIn("[裁剪] 删除最早 1 轮, 保留 5 条消息", out.getvalue())
 
     def test_stops_as_soon_as_estimate_drops_under_threshold(self):
+        # 阈值恰好等于"删掉第一轮后"的估算值: 再删就多余了, 验证删一轮即停
         session = main.Session(make_history(3))
         total = len(json.dumps(session.messages, ensure_ascii=False)) // 2 + 1
         first_turn = make_turn(1)
@@ -203,6 +211,7 @@ class TokenTrimTests(unittest.TestCase):
         self.assertEqual(tool_ids, ["c3"])
 
     def test_never_removes_last_turn(self):
+        # 阈值设为 0 也删不光: 最后一轮必须保留
         session = main.Session([SYSTEM, *make_turn(1)])
         before = list(session.messages)
         with mock.patch.object(main, "MAX_CONTEXT_TOKENS", 0):
@@ -376,6 +385,7 @@ class AskTests(unittest.TestCase):
         self.assertIn("[错误] boom", out.getvalue())
 
     def test_restores_history_trimmed_before_error(self):
+        # 阈值设为 1 让 ask 内部先发生裁剪, 再让 chat 报错, 验证回滚能恢复被裁掉的旧轮
         session = main.Session(make_history(2))
         before = list(session.messages)
         out = io.StringIO()

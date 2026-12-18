@@ -122,6 +122,7 @@ def run_tool(call: dict[str, Any]) -> str:
         return f"ERROR: 工具执行失败: {e}"
 
 
+# 上下文 Token 估算阈值: trim_messages() 超过它就按整轮删最老的对话
 MAX_CONTEXT_TOKENS = 4000
 
 
@@ -130,11 +131,14 @@ class Session:
 
     def __init__(self, messages: list[dict[str, Any]]) -> None:
         self.messages = messages
+        # 跨请求累计的真实 usage; 失败回滚也不清, 因为已发出的请求确实消耗了 token
         self.usage_total = {
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "total_tokens": 0,
         }
+        # 估算基线: 上一次成功请求时的 prompt_tokens 和 messages 长度,
+        # 只有 last_request_len 之后新增的消息需要再额外估算
         self.last_prompt_tokens = 0
         self.last_request_len = 0
 
@@ -189,7 +193,11 @@ def trim_messages(session: Session) -> None:
 
 
 def chat(session: Session, tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    """调用 DeepSeek API"""
+    """调用 DeepSeek API.
+
+    成功时把 usage 累加进 session.usage_total, 并更新估算基线
+    (last_prompt_tokens / last_request_len); 响应不合法时抛 RuntimeError.
+    """
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
