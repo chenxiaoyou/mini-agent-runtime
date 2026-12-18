@@ -11,38 +11,14 @@
 
 ## 工作原理
 
-Agent = `while` 循环 + 持续增长的 `messages`. 核心循环:
+Agent = `while` 循环 + 持续增长的 `messages`:
 
-```mermaid
-flowchart LR
-    U["user 输入"] --> C["chat() 请求模型"]
-    C --> D{"有 tool_calls?"}
-    D -- 是 --> T["run_tool() 执行工具并追加 tool 消息"]
-    T --> C
-    D -- 否 --> F["输出最终回答"]
+```text
+user → chat() ─┬─ 无 tool_calls → 最终回答
+               └─ 有 tool_calls → run_tool() → 追加 tool 消息 → chat()
 ```
 
-以"查一下苏州的天气"为例, 消息在多轮 Tool Call 中的流转:
-
-```mermaid
-sequenceDiagram
-    participant U as 用户
-    participant R as run / Session
-    participant L as DeepSeek API
-    participant T as run_tool / 高德
-    U->>R: 查一下苏州的天气
-    R->>L: chat(system, user, tools)
-    L-->>R: assistant(tool_calls: geocode 苏州)
-    R->>T: run_tool(geocode)
-    T-->>R: adcode=320500 location=...
-    R->>L: chat(追加 assistant 和 tool)
-    L-->>R: assistant(tool_calls: weather 320500)
-    R->>T: run_tool(weather)
-    T-->>R: 苏州市: 小雨, 5℃...
-    R->>L: chat(追加 assistant 和 tool)
-    L-->>R: assistant(最终回答)
-    R-->>U: 输出回答
-```
+一次查询的消息角色: `system → user → assistant(tool_calls) → tool → ... → assistant(最终回答)`.
 
 模型只返回想调用的工具和参数, 本地 `run_tool()` 执行后把结果以 `role="tool"` 追加回历史再请求模型; 没有 `tool_calls` 时结束循环, 最多迭代 `max_iterations` 圈.
 
