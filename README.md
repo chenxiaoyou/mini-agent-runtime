@@ -11,24 +11,15 @@
 
 ## 工作原理
 
-Agent = `while` 循环 + 持续增长的 `messages`. 一次提问的完整流程:
+Agent = `while` 循环 + 持续增长的 `messages`. 核心循环:
 
 ```mermaid
-flowchart TD
-    U["用户输入 user_input"] --> R["run(): 追加 user 消息"]
-    R --> T{"估算 Token 超过阈值?"}
-    T -- 是 --> TR["trim_messages(): 按整轮删最老对话"]
-    T -- 否 --> C["chat(): 请求 DeepSeek"]
-    TR --> C
-    C --> A["追加 assistant 消息, 累计 Token"]
-    A --> D{"存在 tool_calls?"}
-    D -- 否 --> F["输出最终回答, 结束 run()"]
-    D -- 是 --> E["run_tool(): 逐个执行工具"]
-    E --> M["追加 tool 消息, 匹配 tool_call_id"]
-    M --> N{"达到 max_iterations?"}
-    N -- 否 --> T
-    N -- 是 --> S["打印提示并停止"]
-    C -. 请求或响应异常 .-> X["ask(): 打印错误并 restore 快照"]
+flowchart LR
+    U["user 输入"] --> C["chat() 请求模型"]
+    C --> D{"有 tool_calls?"}
+    D -- 是 --> T["run_tool() 执行工具并追加 tool 消息"]
+    T --> C
+    D -- 否 --> F["输出最终回答"]
 ```
 
 以"查一下苏州的天气"为例, 消息在多轮 Tool Call 中的流转:
