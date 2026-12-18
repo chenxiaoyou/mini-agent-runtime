@@ -17,7 +17,7 @@ AMAP_API_KEY = os.environ["AMAP_API_KEY"]
 
 
 # 高德地理编码: 地点名 -> adcode 和经纬度; 业务成功要看 JSON 的 status == "1" (HTTP 200 也可能失败)
-def geocode(address):
+def geocode(address: str) -> str:
     resp = httpx.get(
         AMAP_GEOCODE_URL,
         params={"key": AMAP_API_KEY, "address": address},
@@ -33,8 +33,8 @@ def geocode(address):
     return f"adcode={g['adcode']} location={g['location']}"
 
 
-# 高德天气: extensions="base" 返回实况 lives; city 可以是城市名或 geocode 返回的 adcode
-def weather(city):
+# 高德天气: extensions="base" 返回实况 lives; 高德接口的 city 可以是城市名或 adcode, 本工具 schema 约定模型只传 adcode
+def weather(city: str) -> str:
     resp = httpx.get(
         AMAP_WEATHER_URL,
         params={"key": AMAP_API_KEY, "city": city, "extensions": "base"},
@@ -50,22 +50,7 @@ def weather(city):
     return f"{w['city']}: {w['weather']}, 气温 {w['temperature']}℃, {w['winddirection']} {w['windpower']}级"
 
 
-# 本地工具: 写文件; requires_approval=True 会在步骤 6 触发人工审批
-def write_file(path, content):
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(content)
-    return f"已写入 {path}"
-
-
-# 故障演练工具: mode="sleep" 睡 10 秒 (步骤 4 测超时), 其他值抛异常 (测错误回传)
-def slow_or_fail(mode="sleep"):
-    if mode == "sleep":
-        time.sleep(10)
-        return "done"
-    raise RuntimeError("slow_or_fail 故意失败")
-
-
-# 显式工具注册表: 工具名 -> schema (发给模型), fn (本地执行), requires_approval (步骤 6 用)
+# 显式工具注册表: 工具名 -> schema (发给模型), fn (本地执行)
 TOOLS: dict[str, dict[str, Any]] = {
     "geocode": {
         "schema": {
@@ -86,7 +71,6 @@ TOOLS: dict[str, dict[str, Any]] = {
             },
         },
         "fn": geocode,
-        "requires_approval": False,
     },
     "weather": {
         "schema": {
@@ -97,66 +81,32 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "city": {"type": "string", "description": "geocode 返回的 adcode"}
+                        "city": {
+                            "type": "string",
+                            "description": "geocode 返回的 adcode",
+                        }
                     },
                     "required": ["city"],
                 },
             },
         },
         "fn": weather,
-        "requires_approval": False,
-    },
-    "write_file": {
-        "schema": {
-            "type": "function",
-            "function": {
-                "name": "write_file",
-                "description": "把文本内容写入本地文件",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "文件路径"},
-                        "content": {"type": "string", "description": "要写入的文本"},
-                    },
-                    "required": ["path", "content"],
-                },
-            },
-        },
-        "fn": write_file,
-        "requires_approval": True,
-    },
-    "slow_or_fail": {
-        "schema": {
-            "type": "function",
-            "function": {
-                "name": "slow_or_fail",
-                "description": "测试用工具: mode=sleep 睡 10 秒, mode=fail 抛异常",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "mode": {"type": "string", "description": "sleep 或 fail"}
-                    },
-                    "required": ["mode"],
-                },
-            },
-        },
-        "fn": slow_or_fail,
-        "requires_approval": False,
     },
 }
 
 # 每次请求 chat() 时把全部工具的 schema 传给模型
-TOOL_SCHEMAS = [t["schema"] for t in TOOLS.values()]
+TOOL_SCHEMAS: list[dict[str, Any]] = [t["schema"] for t in TOOLS.values()]
 
 
-def run_tool(call):
-    # 统一执行一个 tool_call: 任何错误都返回 "ERROR: ..." 字符串, 交给模型自纠错
-    name = call["function"]["name"]
+def run_tool(call: dict[str, Any]) -> str:
+    # 统一执行一个 tool_call: 未知工具、参数解析失败、缺必填参数或执行异常都返回 "ERROR: ..." 字符串, 交给模型自纠错
+    func = call.get("function") or {}
+    name = func.get("name")
     if name not in TOOLS:
         return f"ERROR: 未知工具 {name}"
     try:
-        args = json.loads(call["function"]["arguments"])
-    except json.JSONDecodeError as e:
+        args = json.loads(func.get("arguments", ""))
+    except (TypeError, json.JSONDecodeError) as e:
         return f"ERROR: 参数 json 解析失败: {e}"
     # 参数必须是 JSON 对象, 再检查 schema 里 required 的必填参数是否齐全
     required = TOOLS[name]["schema"]["function"]["parameters"].get("required", [])
@@ -172,7 +122,73 @@ def run_tool(call):
         return f"ERROR: 工具执行失败: {e}"
 
 
-def chat(messages, tools=None):
+MAX_CONTEXT_TOKENS = 4000
+
+
+class Session:
+    """一次会话的状态: 消息历史、Token 累计和裁剪估算基线."""
+
+    def __init__(self, messages: list[dict[str, Any]]) -> None:
+        self.messages = messages
+        self.usage_total = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
+        self.last_prompt_tokens = 0
+        self.last_request_len = 0
+
+    def snapshot(self) -> tuple[list[dict[str, Any]], int, int]:
+        # 浅拷贝即可: 运行期只 append/delete 顶层消息, 不会原地修改某条消息 dict
+        return self.messages.copy(), self.last_prompt_tokens, self.last_request_len
+
+    def restore(self, snapshot: tuple[list[dict[str, Any]], int, int]) -> None:
+        messages, self.last_prompt_tokens, self.last_request_len = snapshot
+        self.messages[:] = messages
+
+
+def estimate_tokens(session: Session) -> int:
+    # 上一轮 prompt_tokens(裁剪时按已删轮次扣减) + 之后新增消息的粗略估算 (JSON 字符数 // 2 + 1)
+    new_messages = session.messages[session.last_request_len :]
+    return (
+        session.last_prompt_tokens
+        + len(json.dumps(new_messages, ensure_ascii=False)) // 2
+        + 1
+    )
+
+
+def split_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    # 把 messages[1:] 按每条 role=="user" 切分成完整轮次列表
+    turns = []
+    for msg in messages[1:]:
+        if msg["role"] == "user":
+            turns.append([msg])
+        elif turns:
+            turns[-1].append(msg)
+    return turns
+
+
+def trim_messages(session: Session) -> None:
+    # 超过阈值时从最老的完整轮开始删, 降到阈值以下即停, 保留 system 和最后一轮;
+    # 配对关系随整轮一起保留
+    messages = session.messages
+    turns = split_turns(messages)
+    removed_turns = 0
+    while len(turns) > 1 and estimate_tokens(session) > MAX_CONTEXT_TOKENS:
+        removed = turns.pop(0)
+        del messages[1 : 1 + len(removed)]
+        session.last_request_len = max(0, session.last_request_len - len(removed))
+        session.last_prompt_tokens = max(
+            0,
+            session.last_prompt_tokens
+            - (len(json.dumps(removed, ensure_ascii=False)) // 2 + 1),
+        )
+        removed_turns += 1
+    if removed_turns:
+        print(f"[裁剪] 删除最早 {removed_turns} 轮, 保留 {len(messages)} 条消息")
+
+
+def chat(session: Session, tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """调用 DeepSeek API"""
     headers = {
         "Content-Type": "application/json",
@@ -180,18 +196,34 @@ def chat(messages, tools=None):
     }
     payload = {
         "model": "deepseek-flash",
-        "messages": messages,
+        "messages": session.messages,
         "thinking": {"type": "disabled"},  # 关闭思考模式, 输出结构更简单
     }
     if tools:
         payload["tools"] = tools
     # 显式给 60 秒超时, httpx 默认 5 秒太短
     response = httpx.post(DEEPSEEK_API_URL, headers=headers, json=payload, timeout=60)
-    return response.json()
+    if response.status_code != 200:
+        raise RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
+    try:
+        data = response.json()
+    except ValueError:
+        raise RuntimeError(f"响应不是 json: {response.text[:200]}")
+    if not isinstance(data, dict):
+        raise RuntimeError(f"响应不是 JSON 对象: {str(data)[:200]}")
+    if not data.get("choices"):
+        raise RuntimeError(f"响应缺少 choices: {data}")
+    usage = data.get("usage") or {}
+    for key in session.usage_total:
+        session.usage_total[key] += usage.get(key, 0)
+    session.last_prompt_tokens = usage.get("prompt_tokens", 0)
+    session.last_request_len = len(session.messages)
+    return data
 
 
-def run(messages, user_input, max_iterations=10):
-    # 把这一轮用户输入追加进共享历史. messages 是 while 循环外面建的那个列表,
+def run(session: Session, user_input: str, max_iterations: int = 10) -> None:
+    messages = session.messages
+    # 把这一轮用户输入追加进共享历史. messages 就是 Session 持有的列表,
     # 原地 append 才能让下一次提问也看到之前的对话
     messages.append({"role": "user", "content": user_input})
 
@@ -199,13 +231,22 @@ def run(messages, user_input, max_iterations=10):
     for i in range(1, max_iterations + 1):
         # 这一圈开始的时间, 用来算整圈耗时(perf_counter 是单调计时器, 适合量耗时)
         start = time.perf_counter()
+        # 超过阈值先按整轮裁剪, 再发请求
+        trim_messages(session)
         # 带着当前全部 messages 和 TOOL_SCHEMAS 请求模型
-        data = chat(messages, TOOL_SCHEMAS)
+        data = chat(session, TOOL_SCHEMAS)
         choice = data["choices"][0]
         message = choice["message"]
         # 不管要不要调工具, 都先把 assistant 消息原样追加进历史,
         # 包括最终回答: 否则下一问模型就不知道自己说过什么
         messages.append(message)
+        # 每圈打印本圈用量和累计用量
+        usage = data.get("usage") or {}
+        print(
+            f"[Token] 本圈 prompt={usage.get('prompt_tokens', 0)} "
+            f"completion={usage.get('completion_tokens', 0)} "
+            f"total={usage.get('total_tokens', 0)} | 累计 total={session.usage_total['total_tokens']}"
+        )
         # 没有 tool_calls, 说明模型给出了最终回答, 这是主循环的正常出口
         if not message.get("tool_calls"):
             # 输出撞到 max_tokens 被截断, 提示一句
@@ -221,8 +262,9 @@ def run(messages, user_input, max_iterations=10):
             return
         # 模型可能一次要调多个工具, 逐个执行; 它们都属于同一圈 i
         for call in message["tool_calls"]:
-            name = call["function"]["name"]
-            args_text = call["function"]["arguments"]  # 还是 JSON 字符串
+            func = call.get("function") or {}
+            name = func.get("name")
+            args_text = func.get("arguments")  # 还是 JSON 字符串
             tool_start = time.perf_counter()
             # 统一走 run_tool: 工具不存在, 参数解析失败, 缺必填参数或执行异常
             # 都会转成 "ERROR: ..." 文本作为工具结果回传给模型, 不让循环崩溃
@@ -248,12 +290,23 @@ def run(messages, user_input, max_iterations=10):
     print(f"[提示] 已达到最大轮数 {max_iterations}, 停止")
 
 
+def ask(session: Session, user_input: str) -> None:
+    # 提问前快照消息和估算基线: trim_messages 可能已经删过旧轮次,
+    # 用下标切片回滚会错位, 整份恢复才能保证失败的一轮完全丢弃.
+    # usage_total 不回滚: 失败前发出的请求已经真实消耗了 token
+    snapshot = session.snapshot()
+    try:
+        run(session, user_input)
+    except Exception as e:
+        print(f"[错误] {e}")
+        # 失败的一轮整轮丢弃, 避免留下半截 user 或没配对的 tool_calls
+        session.restore(snapshot)
+
+
 if __name__ == "__main__":
-    # 交互式入口: 所有提问共享同一份 messages, 模型能记住之前的对话
-    messages = [
-        {"role": "system", "content": "你是一个简洁的助手."},
-    ]
+    # 交互式入口: 所有提问共享同一个 Session, 模型能记住之前的对话
+    session = Session([{"role": "system", "content": "你是一个简洁的助手."}])
     while True:
         user_input = input("\n你: ").strip()
         if user_input:
-            run(messages, user_input)
+            ask(session, user_input)
