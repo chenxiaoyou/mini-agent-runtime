@@ -5,9 +5,9 @@
 ## 特性
 
 - **原生 Tool Call 协议**: 显式 `TOOLS` 注册表 + 手写 JSON Schema, `run()` 驱动多轮循环直到模型给出最终回答, 支持一次返回多个工具调用.
-- **真实工具链**: 接入高德 `geocode` / `weather` 两步查询城市天气; 未知工具、参数解析失败、缺必填参数和工具异常统一返回 `ERROR: ...` 交给模型自纠错.
-- **上下文与 Token 管理**: 统计每轮与累计 token; 超过 `MAX_CONTEXT_TOKENS` 时按完整轮裁剪, 永远保留 `system` 与最后一轮, 不拆散 `tool_calls` 与 `tool` 配对.
-- **容错与回滚**: `chat()` 检查 HTTP 状态、JSON 与 `choices`; 单次提问失败时整轮回滚消息和裁剪基线, 不留下半截历史.
+- **真实工具链**: 接入高德 `geocode` / `weather`; 未知工具、参数错误和工具异常统一返回 `ERROR: ...` 交给模型自纠错.
+- **上下文与 Token 管理**: 统计每轮与累计 token; 超过 `MAX_CONTEXT_TOKENS` 时按完整轮裁剪, 保留 `system` 与最后一轮, 不拆散 `tool_calls` / `tool` 配对.
+- **容错与回滚**: `chat()` 检查 HTTP 状态、JSON 与 `choices`; 单次提问失败时整轮回滚消息和裁剪基线.
 
 ## 工作原理
 
@@ -18,38 +18,16 @@ user → chat() ─┬─ 无 tool_calls → 最终回答
                └─ 有 tool_calls → run_tool() → 追加 tool 消息 → chat()
 ```
 
-一次查询的消息角色: `system → user → assistant(tool_calls) → tool → ... → assistant(最终回答)`.
-
 模型只返回想调用的工具和参数, 本地 `run_tool()` 执行后把结果以 `role="tool"` 追加回历史再请求模型; 没有 `tool_calls` 时结束循环, 最多迭代 `max_iterations` 圈.
 
-Token 粗估使用 `上一轮 prompt_tokens + 新增消息 JSON 字符数 // 2 + 1`, 超过阈值时从最老的完整轮开始删除并同步扣减估算基线. 失败的一轮由 `Session.snapshot()` / `restore()` 整轮回滚; `usage_total` 不回滚, 已发出的请求已经真实消耗 token.
+Token 粗估: `上一轮 prompt_tokens + 新增消息 JSON 字符数 // 2 + 1`, 超阈值时从最老的完整轮删除并同步扣减基线. 失败的一轮由 `Session.snapshot()` / `restore()` 整轮回滚; `usage_total` 不回滚.
 
 ## 快速开始
 
-要求 Python >= 3.13 和 [uv](https://docs.astral.sh/uv/).
+要求 Python >= 3.13 和 [uv](https://docs.astral.sh/uv/). 复制 `.env.example` 为 `.env` 并填入 DeepSeek 与高德 Key (缺任意变量启动时会报 `KeyError`).
 
 ```bash
 uv sync
-```
-
-在 `mini_agent/` 根目录创建 `.env` (格式见 `.env.example`, 已被 `.gitignore` 忽略):
-
-```dotenv
-# DeepSeek
-DEEPSEEK_API_URL=https://api.deepseek.com/chat/completions
-DEEPSEEK_API_KEY=sk-your-api-key
-
-# 高德 Web 服务
-AMAP_GEOCODE_URL=https://restapi.amap.com/v3/geocode/geo
-AMAP_WEATHER_URL=https://restapi.amap.com/v3/weather/weatherInfo
-AMAP_API_KEY=your-amap-web-service-key
-```
-
-缺少任意变量会在启动时直接报 `KeyError`.
-
-运行:
-
-```bash
 uv run python main.py
 ```
 
@@ -63,24 +41,21 @@ uv run python main.py
 助手: 苏州天气：小雨，气温 5℃，东风 ≤3 级。出门记得带伞。
 ```
 
-## 项目结构
+## 项目结构与设计取舍
 
 ```text
 mini_agent/
-├── main.py         # 运行时: 工具注册 / 主循环 / Token 与裁剪 / Session 回滚
+├── main.py         # 工具注册 / 主循环 / Token 与裁剪 / Session 回滚
 ├── pyproject.toml
 ├── uv.lock
 ├── .env.example    # 环境变量模板
 └── .env            # 本地环境变量, 不提交
 ```
 
-## 设计取舍
-
-- **不依赖框架**: 直接用 `httpx` 调接口, 请求体、`tool_calls`、消息角色和配对规则都自己处理.
-- **单文件运行时**: 不做多文件拆分, 注意力放在运行时机制而不是工程结构.
+- **不依赖框架**: 直接用 `httpx`, 消息角色、`tool_calls` 和配对规则都自己处理; 单文件, 不做工程拆分.
 - **显式工具定义**: 手工写 JSON Schema, 不用装饰器反射自动生成.
-- **DeepSeek 专用**: `model: deepseek-flash` 与关闭思考模式固定写在 `chat()` 中, 输出结构简单, 便于观察 Tool Call 协议.
-- **保持最小**: 非流式响应; 只做基础容错, 不做错误码分类与重试; 裁剪只按整轮删除不做摘要, 阈值不宜过小以免破坏 DeepSeek 前缀缓存.
+- **DeepSeek 专用**: `model: deepseek-flash` 与关闭思考模式固定写在 `chat()` 中.
+- **保持最小**: 非流式响应; 不做错误码分类与重试; 裁剪按整轮删除, 阈值不宜过小以免破坏前缀缓存.
 
 ## 后续可扩展
 
