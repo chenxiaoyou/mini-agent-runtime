@@ -8,7 +8,6 @@
 - **真实工具链**: 接入高德 `geocode` / `weather` 两步查询城市天气; 未知工具、参数解析失败、缺必填参数和工具异常统一返回 `ERROR: ...` 交给模型自纠错.
 - **上下文与 Token 管理**: 统计每轮与累计 token; 超过 `MAX_CONTEXT_TOKENS` 时按完整轮裁剪, 永远保留 `system` 与最后一轮, 不拆散 `tool_calls` 与 `tool` 配对.
 - **容错与回滚**: `chat()` 检查 HTTP 状态、JSON 与 `choices`; 单次提问失败时整轮回滚消息和裁剪基线, 不留下半截历史.
-- **离线测试**: `test_main.py` 提供 26 个 `unittest`, 不触网即可验证主循环、工具错误处理、裁剪与回滚逻辑.
 
 ## 工作原理
 
@@ -97,18 +96,11 @@ uv run python main.py
 助手: 苏州天气：小雨，气温 5℃，东风 ≤3 级。出门记得带伞。
 ```
 
-运行离线测试 (不调用真实 API, 不依赖 `.env`):
-
-```bash
-uv run python -m unittest -v test_main.py
-```
-
 ## 项目结构
 
 ```text
 mini_agent/
 ├── main.py         # 运行时: 工具注册 / 主循环 / Token 与裁剪 / Session 回滚
-├── test_main.py    # 26 个离线单元测试
 ├── pyproject.toml
 ├── uv.lock
 ├── .env.example    # 环境变量模板
@@ -118,7 +110,7 @@ mini_agent/
 ## 设计取舍
 
 - **不依赖框架**: 直接用 `httpx` 调接口, 请求体、`tool_calls`、消息角色和配对规则都自己处理.
-- **单文件运行时**: 不做多文件拆分, 注意力放在运行时机制而不是工程结构; 测试单独放在 `test_main.py`.
+- **单文件运行时**: 不做多文件拆分, 注意力放在运行时机制而不是工程结构.
 - **显式工具定义**: 手工写 JSON Schema, 不用装饰器反射自动生成.
 - **DeepSeek 专用**: `model: deepseek-flash` 与关闭思考模式固定写在 `chat()` 中, 输出结构简单, 便于观察 Tool Call 协议.
 - **保持最小**: 非流式响应; 只做基础容错, 不做错误码分类与重试; 裁剪只按整轮删除不做摘要, 阈值不宜过小以免破坏 DeepSeek 前缀缓存.
