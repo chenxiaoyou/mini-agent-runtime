@@ -4,7 +4,7 @@
 
 ## 特性
 
-- **原生 Tool Call 协议**: 显式 `TOOLS` 注册表 + 手写 JSON Schema, `run()` 驱动多轮循环直到模型给出最终回答, 支持一次返回多个工具调用.
+- **原生 Tool Call 协议**: 显式 `TOOLS` 注册表 + 手写 JSON Schema, `run()` 驱动多轮循环直到模型给出最终回答, 支持一次返回多个工具调用 (逐个顺序执行).
 - **真实工具链**: 接入高德 `geocode` / `weather`; 未知工具、参数错误和工具异常统一返回 `ERROR: ...` 交给模型自纠错.
 - **上下文与 Token 管理**: 统计每轮与累计 token; 超过 `MAX_CONTEXT_TOKENS` 时按完整轮裁剪, 保留 `system` 与最后一轮, 不拆散 `tool_calls` / `tool` 配对.
 - **容错与回滚**: `chat()` 检查 HTTP 状态、JSON 与 `choices`; 单次提问失败时整轮回滚消息和裁剪基线.
@@ -14,8 +14,8 @@
 Agent = `while` 循环 + 持续增长的 `messages`:
 
 ```text
-user → chat() ─┬─ 无 tool_calls → 最终回答
-               └─ 有 tool_calls → run_tool() → 追加 tool 消息 → chat()
+user → trim_messages() → chat() ─┬─ 无 tool_calls → 最终回答
+                                  └─ 有 tool_calls → run_tool() → 追加 tool 消息 → 回到 trim_messages()
 ```
 
 模型只返回想调用的工具和参数, 本地 `run_tool()` 执行后把结果以 `role="tool"` 追加回历史再请求模型; 没有 `tool_calls` 时结束循环, 最多迭代 `max_iterations` 圈.
@@ -46,8 +46,10 @@ uv run python main.py
 ```text
 mini_agent/
 ├── main.py         # 工具注册 / 主循环 / Token 与裁剪 / Session 回滚
+├── README.md       # 项目介绍
 ├── pyproject.toml
 ├── uv.lock
+├── .gitignore      # 忽略 .env / .venv 等
 ├── .env.example    # 环境变量模板
 └── .env            # 本地环境变量, 不提交
 ```
@@ -60,5 +62,5 @@ mini_agent/
 ## 后续可扩展
 
 - **运行时增强**: API 错误分类与 429/5xx 重试、工具超时、人工审批钩子、流式输出.
-- **工程化**: 按 `llm.py` / `tools.py` / `agent.py` 拆分模块, 增加 Trace 回放页.
-- **模型与工具**: 思考模式 (回传 `reasoning_content`)、并行工具调用、扩展高德 `route` / POI 工具.
+- **工程化**: 按 `llm.py` / `tools.py` / `agent.py` / `usage.py` 拆分模块, 增加 Trace 回放页.
+- **模型与工具**: 思考模式 (回传 `reasoning_content`)、并行执行多个工具调用 (当前逐个顺序执行)、扩展高德 `route` / POI 工具.
