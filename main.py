@@ -129,6 +129,7 @@ MAX_CONTEXT_TOKENS = 4000
 class Session:
     """一次会话的状态: 消息历史、Token 累计和裁剪估算基线."""
 
+    # 初始化会话状态: 消息历史引用、跨请求累计的 usage_total、裁剪估算基线
     def __init__(self, messages: list[dict[str, Any]]) -> None:
         self.messages = messages
         # 跨请求累计的真实 usage; 失败回滚也不清, 因为已发出的请求确实消耗了 token
@@ -142,10 +143,13 @@ class Session:
         self.last_prompt_tokens = 0
         self.last_request_len = 0
 
+    # 提问前保存现场, 失败时 ask() 用它整轮回滚: 返回消息列表浅拷贝和两个估算基线
     def snapshot(self) -> tuple[list[dict[str, Any]], int, int]:
         # 浅拷贝即可: 运行期只 append/delete 顶层消息, 不会原地修改某条消息 dict
         return self.messages.copy(), self.last_prompt_tokens, self.last_request_len
 
+    # 把消息列表和估算基线恢复成快照状态; 用切片赋值原地修改, 因为 run() 持有同一个列表引用;
+    # usage_total 不回滚, 已发出的请求真实消耗了 token
     def restore(self, snapshot: tuple[list[dict[str, Any]], int, int]) -> None:
         messages, self.last_prompt_tokens, self.last_request_len = snapshot
         self.messages[:] = messages
