@@ -14,13 +14,13 @@
 Agent = `while` 循环 + 持续增长的 `messages`:
 
 ```text
-user → trim_messages() → chat() ─┬─ 无 tool_calls → 最终回答
-                                  └─ 有 tool_calls → run_tool() → 追加 tool 消息 → 回到 trim_messages()
+user → trim_if_needed() → chat() ─┬─ 无 tool_calls → 最终回答
+                                  └─ 有 tool_calls → run_tool() → 追加 tool 消息 → 回到 trim_if_needed()
 ```
 
 模型只返回想调用的工具和参数, 本地 `run_tool()` 执行后把结果以 `role="tool"` 追加回历史再请求模型; 没有 `tool_calls` 时结束循环, 最多迭代 `max_iterations` 圈.
 
-Token 粗估: `上一轮 prompt_tokens + 新增消息 JSON 字符数 // 2 + 1`, 超阈值时从最老的完整轮删除并同步扣减基线. 失败的一轮由 `Session.snapshot()` / `restore()` 整轮回滚; `usage_total` 不回滚.
+Token 粗估: `上次已知 known_tokens + 新增消息 rough_tokens()`, 超阈值时由 `Session.trim_if_needed()` 从最老的完整轮删除并同步扣减锚点. 失败的一轮由 `Session.save_checkpoint()` / `rollback()` 整轮回滚; `total_usage` 不回滚.
 
 ## 快速开始
 
@@ -44,7 +44,7 @@ uv run python main.py
 ## 项目结构与设计取舍
 
 ```text
-mini_agent/
+mini-agent/
 ├── main.py         # 工具注册 / 主循环 / Token 与裁剪 / Session 回滚
 ├── README.md       # 项目介绍
 ├── pyproject.toml
